@@ -25,8 +25,9 @@ SOFTWARE.
 use std::io::{self, Write};
 
 use crate::args::TrzArgs;
-use crate::comm::{self, TrzszError, check_path_writable, format_saved_files};
+use crate::comm::{self, TrzszError, format_saved_files};
 use crate::escape::get_escape_chars;
+use crate::receive_path::Directory;
 use crate::transfer::TrzszTransfer;
 use crate::version::TRZSZ_VERSION;
 
@@ -82,25 +83,13 @@ pub fn trz_main(args: &TrzArgs) -> i32 {
     let path = std::env::current_dir()
         .map(|d| d.join(&args.path))
         .unwrap_or_else(|_| args.path.clone());
-    let path = match std::fs::canonicalize(&path) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!(
-                "Get absolute path of [{}] failed: {}",
-                args.path.display(),
-                e
-            );
-            return -1;
+    let destination = match comm::open_writable_directory(&path) {
+        Ok(directory) => directory,
+        Err(error) => {
+            eprintln!("{}", error.message);
+            return -2;
         }
     };
-
-    if let Err(e) = check_path_writable(&path) {
-        eprintln!("{}", e.message);
-        return -2;
-    }
-    let mut resolved_args = args.clone();
-    resolved_args.path = path;
-    let args = &resolved_args;
 
     // Check tmux
     let (tmux_mode, _real_stdout, tmux_pane_width) = match comm::check_tmux() {
@@ -169,7 +158,7 @@ pub fn trz_main(args: &TrzArgs) -> i32 {
     ctrlc::set_handler(move || signal_controller.handle_interrupt()).ok();
 
     // The client filter renders transfer progress; match trzsz-go's CLI behavior.
-    let result = recv_files(&mut transfer, &args, tmux_mode, tmux_pane_width);
+    let result = recv_files(&mut transfer, args, destination, tmux_mode, tmux_pane_width);
 
     match result {
         Ok(_msg) => 0,
@@ -183,6 +172,7 @@ pub fn trz_main(args: &TrzArgs) -> i32 {
 fn recv_files(
     transfer: &mut TrzszTransfer,
     args: &TrzArgs,
+    destination: Directory,
     tmux_mode: comm::TmuxMode,
     tmux_pane_width: i32,
 ) -> Result<String, TrzszError> {
@@ -246,10 +236,11 @@ fn recv_files(
             .unwrap_or(crate::comm::CompressType::Auto),
     )?;
 
-    let local_names = transfer.recv_files(&args.path, &mut None)?;
+    let path = destination.path().to_path_buf();
+    let local_names = transfer.recv_files_into(destination, &mut None)?;
 
     transfer.recv_exit()?;
-    let msg = format_saved_files(&local_names, &args.path);
+    let msg = format_saved_files(&local_names, &path);
     transfer.server_exit(&msg);
     Ok(msg)
 }

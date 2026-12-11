@@ -209,30 +209,20 @@ pub struct TargetFile {
 // ─── Path validation ───────────────────────────────────────────────────────
 
 pub fn check_path_writable(path: &Path) -> Result<(), TrzszError> {
-    let metadata = fs::metadata(path).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            simple_trzsz_error("No such directory", path.display())
-        } else {
-            simple_trzsz_error("Stat error", e)
+    open_writable_directory(path).map(drop)
+}
+
+pub(crate) fn open_writable_directory(
+    path: &Path,
+) -> Result<crate::receive_path::Directory, TrzszError> {
+    crate::receive_path::Directory::open_writable(path).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => simple_trzsz_error("No such directory", path.display()),
+        io::ErrorKind::NotADirectory => simple_trzsz_error("Not a directory", path.display()),
+        io::ErrorKind::PermissionDenied => {
+            simple_trzsz_error("No permission to write", path.display())
         }
-    })?;
-    if !metadata.is_dir() {
-        return Err(simple_trzsz_error("Not a directory", path.display()));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let path_cstr = std::ffi::CString::new(path.as_os_str().as_bytes())
-            .map_err(|e| simple_trzsz_error("Check write permission failed", e))?;
-        if unsafe { libc::access(path_cstr.as_ptr(), libc::W_OK) } != 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::PermissionDenied {
-                return Err(simple_trzsz_error("No permission to write", path.display()));
-            }
-            return Err(simple_trzsz_error("Check write permission failed", error));
-        }
-    }
-    Ok(())
+        _ => simple_trzsz_error("Check write permission failed", error),
+    })
 }
 
 pub fn check_path_readable_single(path: &Path) -> Result<fs::Metadata, TrzszError> {
@@ -361,18 +351,26 @@ pub fn check_duplicate_names(files: &[SourceFile]) -> Result<(), TrzszError> {
 }
 
 pub fn get_new_name(path: &Path, name: &str) -> Result<String, TrzszError> {
+    get_new_name_with(name, |candidate| {
+        fs::symlink_metadata(path.join(candidate)).map(|_| ())
+    })
+}
+
+pub(crate) fn get_new_name_with(
+    name: &str,
+    mut check_entry: impl FnMut(&str) -> io::Result<()>,
+) -> Result<String, TrzszError> {
     const MAX_NAME_LEN: usize = 255;
     if name.len() > MAX_NAME_LEN {
         return Err(simple_trzsz_error("File name too long", name));
     }
-    let full_path = path.join(name);
-    if !full_path.exists() {
-        return Ok(name.to_string());
-    }
-    for i in 0..1000 {
-        let new_name = format!("{}.{}", name, i);
-        if !path.join(&new_name).exists() {
-            return Ok(new_name);
+    let candidates =
+        std::iter::once(name.to_string()).chain((0..1000).map(|i| format!("{name}.{i}")));
+    for candidate in candidates {
+        match check_entry(&candidate) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(error) => return Err(simple_trzsz_error("Check destination name failed", error)),
         }
     }
     Err(simple_trzsz_error("Fail to assign new file name to", name))

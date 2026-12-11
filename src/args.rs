@@ -144,7 +144,7 @@ pub struct TrzszArgs {
     #[arg(short = 'd', long = "dragfile")]
     pub dragfile: bool,
 
-    /// enable zmodem lrzsz (rz / sz)
+    /// enable Zmodem (use lrzsz 0.13.0+ or a patched rz to receive files)
     #[arg(short = 'z', long = "zmodem")]
     pub zmodem: bool,
 

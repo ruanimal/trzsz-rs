@@ -1,9 +1,9 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
 
 use crate::comm::{FileReader, FileWriter, SourceFile};
 use crate::escape;
+use crate::receive_path::{self, Directory};
 
 const MAX_ARCHIVE_HEADER_SIZE: usize = 16 * 1024 * 1024;
 
@@ -137,8 +137,9 @@ impl FileReader for ArchiveFileReader {
 }
 
 pub(crate) struct ArchiveFileWriter {
-    root: PathBuf,
+    root: Directory,
     path_id: i32,
+    overwrite: bool,
     header: Vec<u8>,
     file: Option<File>,
     remaining: u64,
@@ -146,10 +147,11 @@ pub(crate) struct ArchiveFileWriter {
 }
 
 impl ArchiveFileWriter {
-    pub(crate) fn new(root: PathBuf, path_id: i32) -> Self {
+    pub(crate) fn new(root: Directory, path_id: i32, overwrite: bool) -> Self {
         Self {
             root,
             path_id,
+            overwrite,
             header: Vec::new(),
             file: None,
             remaining: 0,
@@ -167,18 +169,16 @@ impl ArchiveFileWriter {
         let source: SourceFile = serde_json::from_str(json)
             .map_err(|error| invalid_data(format!("Invalid archive source file: {error}")))?;
         validate_archive_entry(&source, self.path_id)?;
-        validate_archive_parent(&self.root, &source)?;
-        let path = archive_entry_path(&self.root, &source)?;
+        let [_, parents @ .., name] = source.rel_path.as_slice() else {
+            return Err(invalid_data("Archive entry is missing a name"));
+        };
+        let parent = self.root.walk(parents.iter().map(String::as_str), None)?;
+        let directory = parent.as_ref().unwrap_or(&self.root);
+        let perm = source.perm.unwrap_or(0);
         if source.is_dir {
-            create_archive_directory(&path, source.perm.unwrap_or(0))?;
+            directory.open_directory(name, Some(perm | 0o700))?;
         } else {
-            let parent = path
-                .parent()
-                .ok_or_else(|| invalid_data("Archive file has no parent directory"))?;
-            if !parent.is_dir() {
-                return Err(invalid_data("Archive parent directory is missing"));
-            }
-            let file = create_archive_file(&path, source.perm.unwrap_or(0))?;
+            let file = directory.open_file(name, perm | 0o600, self.overwrite, true)?;
             self.remaining = source.size as u64;
             self.file = Some(file);
             if self.remaining == 0 {
@@ -258,93 +258,10 @@ fn validate_archive_entry(source: &SourceFile, path_id: i32) -> io::Result<()> {
         return Err(invalid_data("Invalid source file in archive"));
     }
     for part in &source.rel_path {
-        validate_archive_path_part(part)?;
+        receive_path::validate_name(part)?;
     }
     Ok(())
 }
-pub(crate) fn validate_archive_root(name: &str) -> io::Result<()> {
-    validate_archive_path_part(name)
-}
-
-fn validate_archive_path_part(part: &str) -> io::Result<()> {
-    let mut components = Path::new(part).components();
-    if part.is_empty()
-        || part == "."
-        || part == ".."
-        || part.contains(['/', '\\'])
-        || !matches!(components.next(), Some(std::path::Component::Normal(_)))
-        || components.next().is_some()
-    {
-        return Err(invalid_data("Invalid path in archive"));
-    }
-    Ok(())
-}
-
-fn validate_archive_parent(root: &Path, source: &SourceFile) -> io::Result<()> {
-    let mut parent = root.to_path_buf();
-    for part in &source.rel_path[1..source.rel_path.len() - 1] {
-        parent.push(part);
-        let metadata = fs::symlink_metadata(&parent)
-            .map_err(|_| invalid_data("Archive parent directory is missing"))?;
-        if !metadata.file_type().is_dir() {
-            return Err(invalid_data("Archive parent is not a directory"));
-        }
-    }
-    Ok(())
-}
-fn create_archive_file(path: &Path, perm: u32) -> io::Result<File> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() => {}
-        Ok(_) => return Err(invalid_data("Archive file conflicts with existing path")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode((perm | 0o600) & 0o777);
-    }
-    options.open(path)
-}
-
-fn archive_entry_path(root: &Path, source: &SourceFile) -> io::Result<PathBuf> {
-    let mut path = root.to_path_buf();
-    for part in &source.rel_path[1..] {
-        path.push(part);
-    }
-    Ok(path)
-}
-
-fn create_archive_directory(path: &Path, perm: u32) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_dir() => return Ok(()),
-        Ok(_) => {
-            return Err(invalid_data(
-                "Archive directory conflicts with existing file",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| invalid_data("Archive directory has no parent"))?;
-    if !parent.is_dir() {
-        return Err(invalid_data("Archive parent directory is missing"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = fs::DirBuilder::new();
-        builder.mode((perm | 0o700) & 0o777).create(path)?;
-    }
-    #[cfg(not(unix))]
-    fs::create_dir(path)?;
-    Ok(())
-}
-
 fn invalid_data(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
@@ -353,6 +270,8 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
     fn snapshot(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
         fn visit(root: &Path, current: &Path, files: &mut BTreeMap<String, Option<Vec<u8>>>) {
@@ -410,7 +329,8 @@ mod tests {
             let destination_root = destination.path().join("bundle");
             fs::create_dir(&destination_root).unwrap();
             let mut reader = ArchiveFileReader::new(children.clone(), 0).unwrap();
-            let mut writer = ArchiveFileWriter::new(destination_root.clone(), 0);
+            let mut writer =
+                ArchiveFileWriter::new(Directory::open(&destination_root).unwrap(), 0, false);
             copy_archive(&mut reader, &mut writer, chunk);
             assert_eq!(snapshot(&destination_root), expected, "chunk size {chunk}");
         }
@@ -422,10 +342,10 @@ mod tests {
         let root = destination.path().join("bundle");
         fs::create_dir(&root).unwrap();
 
-        let mut invalid = ArchiveFileWriter::new(root.clone(), 0);
+        let mut invalid = ArchiveFileWriter::new(Directory::open(&root).unwrap(), 0, false);
         assert!(invalid.write_all(b"not-an-archive-header\n").is_err());
 
-        let mut truncated = ArchiveFileWriter::new(root.clone(), 0);
+        let mut truncated = ArchiveFileWriter::new(Directory::open(&root).unwrap(), 0, false);
         truncated.write_all(b"partial-header").unwrap();
         assert_eq!(
             truncated.close().unwrap_err().kind(),
@@ -443,7 +363,84 @@ mod tests {
             perm: None,
         };
         let header = format!("{}\n", escape::encode_string(&escaping.marshal().unwrap()));
-        let mut traversal = ArchiveFileWriter::new(root, 0);
+        let mut traversal = ArchiveFileWriter::new(Directory::open(&root).unwrap(), 0, false);
         assert!(traversal.write_all(header.as_bytes()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_writer_rejects_linked_parent_directory() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("folder")).unwrap();
+        std::os::unix::fs::symlink("folder", root.path().join("linked")).unwrap();
+        let source = serde_json::json!({
+            "path_id": 0,
+            "path_name": ["bundle", "linked", "file.txt"],
+            "is_dir": false
+        });
+        let header = format!("{}\n", escape::encode_string(&source.to_string()));
+        let mut writer = ArchiveFileWriter::new(Directory::open(root.path()).unwrap(), 0, false);
+
+        assert_eq!(
+            writer.write_all(header.as_bytes()).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
+        assert!(
+            root.path()
+                .join("folder")
+                .read_dir()
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn archive_writer_keeps_its_open_destination_directory() {
+        let destination = tempfile::tempdir().unwrap();
+        let root = destination.path().join("bundle");
+        let original = destination.path().join("original");
+        fs::create_dir(&root).unwrap();
+        let mut writer = ArchiveFileWriter::new(Directory::open(&root).unwrap(), 0, false);
+
+        fs::rename(&root, &original).unwrap();
+        fs::create_dir(&root).unwrap();
+
+        let entry = serde_json::json!({
+            "path_id": 0,
+            "path_name": ["bundle", "empty.txt"],
+            "is_dir": false
+        });
+        let line = format!("{}\n", escape::encode_string(&entry.to_string()));
+        writer.write_all(line.as_bytes()).unwrap();
+        writer.close().unwrap();
+
+        assert!(original.join("empty.txt").is_file());
+        assert!(root.read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn archive_cleanup_removes_its_entries_and_leaves_unrelated_contents() {
+        let destination = tempfile::tempdir().unwrap();
+        let mut directory = Directory::open(destination.path()).unwrap();
+        let mut cleanup = Vec::new();
+        directory.track_received(&mut cleanup);
+        let root = directory.create_new_directory("bundle", 0o700).unwrap();
+        let mut writer = ArchiveFileWriter::new(root, 0, false);
+        let entry = serde_json::json!({
+            "path_id": 0,
+            "path_name": ["bundle", "received.txt"],
+            "is_dir": false
+        });
+        let line = format!("{}\n", escape::encode_string(&entry.to_string()));
+        writer.write_all(line.as_bytes()).unwrap();
+        writer.close().unwrap();
+        drop(writer);
+        let bundle = destination.path().join("bundle");
+        fs::write(bundle.join("other.txt"), b"unrelated").unwrap();
+
+        assert_eq!(cleanup[0].delete_received().len(), 1);
+        assert!(!bundle.join("received.txt").exists());
+        assert_eq!(fs::read(bundle.join("other.txt")).unwrap(), b"unrelated");
     }
 }

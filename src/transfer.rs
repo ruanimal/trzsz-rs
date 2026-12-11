@@ -22,8 +22,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
-use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -42,10 +42,11 @@ use crate::archive::{ArchiveFileReader, ArchiveFileWriter};
 use crate::buffer::TrzszBuffer;
 use crate::comm::{
     CompressType, FileReader, FileWriter, SimpleFileReader, SimpleFileWriter, SourceFile,
-    TargetFile, TrzszError, err_stopped, get_new_name, write_all,
+    TargetFile, TrzszError, err_stopped, get_new_name_with, write_all,
 };
 use crate::escape::{self, EscapeTable};
 use crate::progress::ProgressCallback;
+use crate::receive_path::{self, Cleanup, Directory};
 use crate::version::{TRZSZ_VERSION, TrzszVersion};
 
 pub const K_PROTOCOL_VERSION2: i32 = 2;
@@ -176,6 +177,14 @@ fn default_bufsize() -> i64 {
 
 // ─── TrzszTransfer ─────────────────────────────────────────────────────────
 
+type HostWriterFactory<'a> =
+    &'a mut dyn FnMut(&str) -> Result<(Option<Box<dyn FileWriter>>, String), TrzszError>;
+
+enum ReceiveTarget<'a> {
+    Directory(Directory),
+    Writer(HostWriterFactory<'a>),
+}
+
 pub struct TrzszTransfer {
     pub buffer: TrzszBuffer,
     pub writer: Box<dyn Write + Send>,
@@ -199,6 +208,8 @@ pub struct TrzszTransfer {
     pub transfer_config: TransferConfig,
     pub peer_lang: String,
     pub created_files: Vec<String>,
+    received_paths: HashSet<String>,
+    received_cleanup: Vec<Arc<Cleanup>>,
     pub tunnel_connected: bool,
     pub tmux_integration: bool,
     tunnel_tx: mpsc::SyncSender<std::net::TcpStream>,
@@ -237,6 +248,8 @@ impl TrzszTransfer {
                 ..Default::default()
             },
             created_files: Vec::new(),
+            received_paths: HashSet::new(),
+            received_cleanup: Vec::new(),
             peer_lang: String::new(),
             tunnel_connected: false,
             tmux_integration: false,
@@ -890,9 +903,24 @@ impl TrzszTransfer {
         self.created_files.push(path.to_string());
     }
 
+    fn add_received_path(&mut self, path: &Path) {
+        let path = path.to_string_lossy().into_owned();
+        self.received_paths.insert(path.clone());
+        self.created_files.push(path);
+    }
+
     pub fn delete_created_files(&mut self) -> Vec<String> {
-        let mut deleted = Vec::new();
+        let mut deleted: Vec<String> = self
+            .received_cleanup
+            .iter()
+            .rev()
+            .flat_map(|cleanup| cleanup.delete_received())
+            .collect();
         for path in &self.created_files {
+            // Paths registered by callers retain their explicit cleanup behavior.
+            if self.received_paths.contains(path) {
+                continue;
+            }
             let path = Path::new(path);
             let removed = match fs::symlink_metadata(path) {
                 Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir_all(path),
@@ -1158,20 +1186,25 @@ impl TrzszTransfer {
         &mut self,
         path: &Path,
     ) -> Result<(Option<Box<dyn FileWriter>>, String), TrzszError> {
-        let mut open_file = None;
-        let (file, local_name, _) = self.recv_file_name_with_source_name(path, &mut open_file)?;
+        let mut directory =
+            Directory::open(path).map_err(|error| file_creation_error(path, error))?;
+        directory.track_received(&mut self.received_cleanup);
+        let mut target = ReceiveTarget::Directory(directory);
+        let (file, local_name, _) = self.recv_file_name_with_source_name(&mut target)?;
         Ok((file, local_name))
     }
 
     fn recv_file_name_with_source_name(
         &mut self,
-        path: &Path,
-        open_file: &mut Option<
-            &mut dyn FnMut(&str) -> Result<(Option<Box<dyn FileWriter>>, String), TrzszError>,
-        >,
+        target: &mut ReceiveTarget<'_>,
     ) -> Result<(Option<Box<dyn FileWriter>>, String, String), TrzszError> {
         let file_name = self.recv_string("NAME", false, self.get_new_timeout())?;
         let (mut file, local_name, source_name) = if self.transfer_config.directory {
+            let ReceiveTarget::Directory(directory) = target else {
+                return Err(crate::comm::simple_error(
+                    "Host-provided writers do not support directory transfers",
+                ));
+            };
             let src_file: SourceFile =
                 serde_json::from_str(&file_name).map_err(|e| TrzszError {
                     message: e.to_string(),
@@ -1179,17 +1212,24 @@ impl TrzszTransfer {
                     trace: false,
                 })?;
             let source_name = src_file.get_file_name().to_string();
-            let (f, ln) = self.create_dir_or_file(path, &src_file, true)?;
+            let (f, ln) = self.create_dir_or_file(directory, &src_file, true)?;
             (f, ln, source_name)
-        } else if let Some(open_file) = open_file.as_mut() {
-            let (file, local_name) = (**open_file)(&file_name)?;
-            let file = file.ok_or_else(|| {
-                crate::comm::simple_error("Host-provided writer factory returned no file writer")
-            })?;
-            (Some(file), local_name, file_name)
         } else {
-            let (f, ln) = self.create_file(path, &file_name)?;
-            (f, ln, file_name)
+            receive_path::validate_name(&file_name)
+                .map_err(|error| crate::comm::simple_trzsz_error("Invalid file name", error))?;
+            let (file, local_name) = match target {
+                ReceiveTarget::Directory(directory) => self.create_file(directory, &file_name)?,
+                ReceiveTarget::Writer(open_file) => {
+                    let (file, local_name) = open_file(&file_name)?;
+                    let file = file.ok_or_else(|| {
+                        crate::comm::simple_error(
+                            "Host-provided writer factory returned no file writer",
+                        )
+                    })?;
+                    (Some(file), local_name)
+                }
+            };
+            (file, local_name, file_name)
         };
         if let Err(error) = self.send_string("SUCC", &local_name) {
             if let Some(file) = file.as_mut() {
@@ -1202,11 +1242,8 @@ impl TrzszTransfer {
 
     fn recv_file_name_v3(
         &mut self,
-        path: &Path,
+        target: &mut ReceiveTarget<'_>,
         progress: &mut Option<&mut dyn ProgressCallback>,
-        open_file: &mut Option<
-            &mut dyn FnMut(&str) -> Result<(Option<Box<dyn FileWriter>>, String), TrzszError>,
-        >,
     ) -> Result<(Option<Box<dyn FileWriter>>, String, String), TrzszError> {
         let payload = self.recv_string("NAME", false, self.get_new_timeout())?;
         let source: SourceFile = serde_json::from_str(&payload)
@@ -1215,19 +1252,26 @@ impl TrzszTransfer {
             return Err(crate::comm::simple_error("Invalid source file size"));
         }
         let source_name = source.get_file_name().to_string();
-        let (mut file, local_name) = if let Some(open_file) = open_file.as_mut() {
-            if source.is_dir || source.archive || source.rel_path.len() != 1 {
-                return Err(crate::comm::simple_error(
-                    "Host-provided writers do not support directory transfers",
-                ));
+        let (mut file, local_name) = match target {
+            ReceiveTarget::Directory(directory) => {
+                self.create_dir_or_file(directory, &source, false)?
             }
-            let (file, local_name) = (**open_file)(&source_name)?;
-            let file = file.ok_or_else(|| {
-                crate::comm::simple_error("Host-provided writer factory returned no file writer")
-            })?;
-            (Some(file), local_name)
-        } else {
-            self.create_dir_or_file(path, &source, false)?
+            ReceiveTarget::Writer(open_file) => {
+                if source.is_dir || source.archive || source.rel_path.len() != 1 {
+                    return Err(crate::comm::simple_error(
+                        "Host-provided writers do not support directory transfers",
+                    ));
+                }
+                receive_path::validate_name(&source_name)
+                    .map_err(|error| crate::comm::simple_trzsz_error("Invalid file name", error))?;
+                let (file, local_name) = open_file(&source_name)?;
+                let file = file.ok_or_else(|| {
+                    crate::comm::simple_error(
+                        "Host-provided writer factory returned no file writer",
+                    )
+                })?;
+                (Some(file), local_name)
+            }
         };
         let target_size =
             match file.as_ref() {
@@ -1338,7 +1382,16 @@ impl TrzszTransfer {
         path: &Path,
         progress: &mut Option<&mut dyn ProgressCallback>,
     ) -> Result<Vec<String>, TrzszError> {
-        self.recv_files_inner(path, progress, &mut None)
+        let directory = Directory::open(path).map_err(|error| file_creation_error(path, error));
+        self.recv_files_inner(directory.map(ReceiveTarget::Directory), progress)
+    }
+
+    pub(crate) fn recv_files_into(
+        &mut self,
+        directory: Directory,
+        progress: &mut Option<&mut dyn ProgressCallback>,
+    ) -> Result<Vec<String>, TrzszError> {
+        self.recv_files_inner(Ok(ReceiveTarget::Directory(directory)), progress)
     }
 
     /// Receive files using a host-provided writer factory instead of creating
@@ -1346,28 +1399,22 @@ impl TrzszTransfer {
     /// library's filesystem-backed archive writer and are rejected here.
     pub fn recv_files_with_writer<F>(
         &mut self,
-        path: &Path,
+        _path: &Path,
         progress: &mut Option<&mut dyn ProgressCallback>,
         mut open_file: F,
     ) -> Result<Vec<String>, TrzszError>
     where
         F: FnMut(&str) -> Result<(Option<Box<dyn FileWriter>>, String), TrzszError>,
     {
-        let mut open_file: Option<
-            &mut dyn FnMut(&str) -> Result<(Option<Box<dyn FileWriter>>, String), TrzszError>,
-        > = Some(&mut open_file);
-        self.recv_files_inner(path, progress, &mut open_file)
+        self.recv_files_inner(Ok(ReceiveTarget::Writer(&mut open_file)), progress)
     }
 
     fn recv_files_inner(
         &mut self,
-        path: &Path,
+        target: Result<ReceiveTarget<'_>, TrzszError>,
         progress: &mut Option<&mut dyn ProgressCallback>,
-        open_file: &mut Option<
-            &mut dyn FnMut(&str) -> Result<(Option<Box<dyn FileWriter>>, String), TrzszError>,
-        >,
     ) -> Result<Vec<String>, TrzszError> {
-        if self.transfer_config.directory && open_file.is_some() {
+        if self.transfer_config.directory && matches!(&target, Ok(ReceiveTarget::Writer(_))) {
             return Err(crate::comm::simple_error(
                 "Host-provided writers do not support directory transfers",
             ));
@@ -1376,13 +1423,20 @@ impl TrzszTransfer {
         if let Some(p) = progress.as_mut() {
             p.on_num(num);
         }
+        if num <= 0 {
+            return Ok(Vec::new());
+        }
+        let mut target = target?;
+        if let ReceiveTarget::Directory(directory) = &mut target {
+            directory.track_received(&mut self.received_cleanup);
+        }
         let mut local_names = Vec::new();
         for _ in 0..num {
             let (file_opt, local_name, source_name) =
                 if self.transfer_config.protocol >= K_PROTOCOL_VERSION3 {
-                    self.recv_file_name_v3(path, progress, open_file)?
+                    self.recv_file_name_v3(&mut target, progress)?
                 } else {
-                    self.recv_file_name_with_source_name(path, open_file)?
+                    self.recv_file_name_with_source_name(&mut target)?
                 };
             if let Some(p) = progress.as_mut() {
                 p.on_name(&source_name);
@@ -1410,96 +1464,107 @@ impl TrzszTransfer {
 
     fn create_file(
         &mut self,
-        path: &Path,
+        directory: &Directory,
         name: &str,
     ) -> Result<(Option<Box<dyn FileWriter>>, String), TrzszError> {
         let local_name = if self.transfer_config.overwrite {
             name.to_string()
         } else {
-            get_new_name(path, name)?
+            get_new_name_with(name, |candidate| directory.check_entry(candidate))?
         };
-        let full_path = path.join(&local_name);
-        let file = fs::File::create(&full_path).map_err(|e| file_creation_error(&full_path, e))?;
-        self.add_created_files(full_path.to_str().unwrap_or(""));
+        let full_path = directory.path().join(&local_name);
+        let file = directory
+            .open_file(&local_name, 0o666, self.transfer_config.overwrite, true)
+            .map_err(|error| file_creation_error(&full_path, error))?;
+        self.add_received_path(&full_path);
         Ok((Some(Box::new(SimpleFileWriter { file })), local_name))
     }
 
     fn create_dir_or_file(
         &mut self,
-        path: &Path,
+        directory: &Directory,
         src_file: &SourceFile,
         truncate: bool,
     ) -> Result<(Option<Box<dyn FileWriter>>, String), TrzszError> {
-        if src_file.rel_path.is_empty() {
+        let Some((root_name, relative)) = src_file.rel_path.split_first() else {
             return Err(crate::comm::simple_error(
                 "Invalid source file: empty path_name",
             ));
-        }
-        if src_file.archive {
-            crate::archive::validate_archive_root(&src_file.rel_path[0]).map_err(|error| {
-                crate::comm::simple_trzsz_error("Invalid archive root path", error)
+        };
+        let root_error = if src_file.archive {
+            "Invalid archive root path"
+        } else {
+            "Invalid source file path"
+        };
+        receive_path::validate_name(root_name)
+            .map_err(|error| crate::comm::simple_trzsz_error(root_error, error))?;
+        for name in relative {
+            receive_path::validate_name(name).map_err(|error| {
+                crate::comm::simple_trzsz_error("Invalid source file path", error)
             })?;
         }
-        let local_name = if self.transfer_config.overwrite {
-            src_file.rel_path[0].clone()
-        } else if let Some(v) = self.file_name_map.get(&src_file.path_id) {
-            v.clone()
+        if src_file.archive && (!src_file.is_dir || !relative.is_empty()) {
+            return Err(crate::comm::simple_error("Invalid archive root directory"));
+        }
+        let overwrite = self.transfer_config.overwrite;
+        let mapped_name = self.file_name_map.get(&src_file.path_id);
+        let new_root = !overwrite && mapped_name.is_none();
+        let local_name = if overwrite {
+            root_name.clone()
+        } else if let Some(name) = mapped_name {
+            name.clone()
         } else {
-            let name = get_new_name(path, &src_file.rel_path[0])?;
-            self.file_name_map.insert(src_file.path_id, name.clone());
-            name
+            get_new_name_with(root_name, |candidate| directory.check_entry(candidate))?
         };
 
-        if src_file.archive {
-            if !src_file.is_dir {
-                return Err(crate::comm::simple_error("Archive is not a directory"));
-            }
-            let root = path.join(&local_name);
-            create_dir_all_with_mode(&root, src_file.perm.unwrap_or(0) | 0o700).map_err(
-                |error| crate::comm::simple_trzsz_error("Create archive directory failed", error),
-            )?;
-            self.add_created_files(root.to_str().unwrap_or(""));
-            let writer = ArchiveFileWriter::new(root, src_file.path_id);
-            return Ok((Some(Box::new(writer)), local_name));
-        }
-        if src_file.is_dir {
-            let full_path = if src_file.rel_path.len() > 1 {
-                let parts: Vec<&str> = src_file.rel_path[1..].iter().map(|s| s.as_str()).collect();
-                path.join(&local_name).join(parts.join("/"))
+        let root;
+        let parent;
+        let (directory, name) = if let Some((name, parents)) = relative.split_last() {
+            root = (if new_root {
+                directory.create_new_directory(&local_name, 0o700)
             } else {
-                path.join(&local_name)
-            };
-            create_dir_all_with_mode(&full_path, src_file.perm.unwrap_or(0) | 0o700).map_err(
-                |e| TrzszError {
-                    message: e.to_string(),
-                    err_type: String::new(),
-                    trace: false,
-                },
-            )?;
-            self.add_created_files(full_path.to_str().unwrap_or(""));
-            return Ok((None, local_name));
-        }
-
-        let full_path = if src_file.rel_path.len() > 1 {
-            let parts: Vec<&str> = src_file.rel_path[1..src_file.rel_path.len() - 1]
-                .iter()
-                .map(|s| s.as_str())
-                .collect();
-            let dir = path.join(&local_name).join(parts.join("/"));
-            create_dir_all_with_mode(&dir, 0o700).map_err(|e| TrzszError {
-                message: e.to_string(),
-                err_type: String::new(),
-                trace: false,
-            })?;
-            dir.join(src_file.get_file_name())
+                directory.open_directory(&local_name, Some(0o700))
+            })
+            .map_err(|error| file_creation_error(&directory.path().join(&local_name), error))?;
+            parent = root
+                .walk(parents.iter().map(String::as_str), Some(0o700))
+                .map_err(|error| {
+                    crate::comm::simple_trzsz_error("Create parent directory failed", error)
+                })?;
+            (parent.as_ref().unwrap_or(&root), name)
         } else {
-            path.join(&local_name)
+            (directory, &local_name)
         };
-
-        let file = create_file_with_mode(&full_path, src_file.perm.unwrap_or(0) | 0o600, truncate)
-            .map_err(|e| file_creation_error(&full_path, e))?;
-        self.add_created_files(full_path.to_str().unwrap_or(""));
-        Ok((Some(Box::new(SimpleFileWriter { file })), local_name))
+        let full_path = directory.path().join(name);
+        let mode = src_file.perm.unwrap_or(0);
+        let writer: Option<Box<dyn FileWriter>> = if src_file.is_dir {
+            let child = (if new_root && relative.is_empty() {
+                directory.create_new_directory(name, mode | 0o700)
+            } else {
+                directory.open_directory(name, Some(mode | 0o700))
+            })
+            .map_err(|error| file_creation_error(&full_path, error))?;
+            if src_file.archive {
+                Some(Box::new(ArchiveFileWriter::new(
+                    child,
+                    src_file.path_id,
+                    overwrite,
+                )))
+            } else {
+                None
+            }
+        } else {
+            let file = directory
+                .open_file(name, mode | 0o600, overwrite, truncate)
+                .map_err(|error| file_creation_error(&full_path, error))?;
+            Some(Box::new(SimpleFileWriter { file }))
+        };
+        if new_root {
+            self.file_name_map
+                .insert(src_file.path_id, local_name.clone());
+        }
+        self.add_received_path(&full_path);
+        Ok((writer, local_name))
     }
 
     pub(crate) fn set_last_chunk_time(&mut self, chunk_time: Duration) {
@@ -1552,33 +1617,6 @@ fn file_creation_error(path: &Path, error: io::Error) -> TrzszError {
         err_type: String::new(),
         trace: false,
     }
-}
-
-fn create_file_with_mode(path: &Path, mode: u32, truncate: bool) -> io::Result<fs::File> {
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(truncate);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(mode & 0o777);
-    }
-    options.open(path)
-}
-
-#[cfg(unix)]
-fn create_dir_all_with_mode(path: &Path, mode: u32) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true).mode(mode & 0o777).create(path)
-}
-
-#[cfg(not(unix))]
-fn create_dir_all_with_mode(path: &Path, _mode: u32) -> io::Result<()> {
-    fs::create_dir_all(path)
 }
 
 fn close_file_reader(file: &mut dyn FileReader) -> Result<(), TrzszError> {
@@ -1922,12 +1960,171 @@ mod tests {
             perm: None,
         };
         let mut transfer = TrzszTransfer::new(Box::new(std::io::sink()));
+        let directory = Directory::open(&destination).unwrap();
         let error = transfer
-            .create_dir_or_file(&destination, &source, false)
+            .create_dir_or_file(&directory, &source, false)
             .err()
             .unwrap();
         assert!(error.message.contains("Invalid archive root path"));
         assert!(!outside.exists());
+    }
+
+    #[test]
+    fn invalid_receive_names_are_rejected_before_creating_paths() {
+        let destination = tempfile::tempdir().unwrap();
+        for (protocol, directory, name) in [
+            (1, false, ".".to_string()),
+            (
+                2,
+                true,
+                serde_json::json!({
+                    "path_id": 0,
+                    "path_name": ["folder", "", "file.txt"],
+                    "is_dir": false
+                })
+                .to_string(),
+            ),
+            (
+                3,
+                true,
+                serde_json::json!({
+                    "path_id": 0,
+                    "path_name": ["folder", "two/names"],
+                    "is_dir": true
+                })
+                .to_string(),
+            ),
+        ] {
+            let mut transfer = TrzszTransfer::new(Box::new(std::io::sink()));
+            transfer.transfer_config.protocol = protocol;
+            transfer.transfer_config.directory = directory;
+            let wire = format!("#NUM:1\n#NAME:{}\n", escape::encode_string(&name));
+            transfer.add_received_data(wire.as_bytes(), false);
+
+            let error = transfer
+                .recv_files(destination.path(), &mut None)
+                .unwrap_err();
+            assert!(
+                error
+                    .message
+                    .contains("Expected a single file or directory name")
+            );
+            assert!(destination.path().read_dir().unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    fn receive_cleanup_preserves_preexisting_files_and_directories() {
+        let destination = tempfile::tempdir().unwrap();
+        let existing = destination.path().join("bundle");
+        let existing_file = existing.join("existing.txt");
+        fs::create_dir(&existing).unwrap();
+        fs::write(&existing_file, b"existing").unwrap();
+
+        let mut transfer = TrzszTransfer::new(Box::new(std::io::sink()));
+        let mut directory = Directory::open(destination.path()).unwrap();
+        directory.track_received(&mut transfer.received_cleanup);
+        transfer.transfer_config.overwrite = true;
+        for (path, is_dir) in [
+            (vec!["bundle"], true),
+            (vec!["bundle", "existing.txt"], false),
+            (vec!["bundle", "new", "received.txt"], false),
+        ] {
+            let source: SourceFile = serde_json::from_value(serde_json::json!({
+                "path_id": 0,
+                "path_name": path,
+                "is_dir": is_dir
+            }))
+            .unwrap();
+            drop(
+                transfer
+                    .create_dir_or_file(&directory, &source, false)
+                    .unwrap(),
+            );
+        }
+
+        assert_eq!(transfer.delete_created_files().len(), 2);
+        assert!(transfer.delete_created_files().is_empty());
+        assert_eq!(fs::read(existing_file).unwrap(), b"existing");
+        assert!(!existing.join("new").exists());
+    }
+
+    #[test]
+    fn receive_cleanup_preserves_entries_at_a_replaced_parent_path() {
+        let destination = tempfile::tempdir().unwrap();
+        let path = destination.path();
+        let mut transfer = TrzszTransfer::new(Box::new(std::io::sink()));
+        let mut directory = Directory::open(path).unwrap();
+        directory.track_received(&mut transfer.received_cleanup);
+        let source: SourceFile = serde_json::from_value(serde_json::json!({
+            "path_id": 0,
+            "path_name": ["bundle", "file.txt"],
+            "is_dir": false
+        }))
+        .unwrap();
+        drop(
+            transfer
+                .create_dir_or_file(&directory, &source, false)
+                .unwrap(),
+        );
+
+        fs::rename(path.join("bundle"), path.join("original")).unwrap();
+        fs::create_dir(path.join("bundle")).unwrap();
+        fs::write(path.join("bundle/file.txt"), b"other file").unwrap();
+
+        assert!(transfer.delete_created_files().is_empty());
+        assert_eq!(
+            fs::read(path.join("bundle/file.txt")).unwrap(),
+            b"other file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_receive_paths_are_not_used_for_writes() {
+        use std::os::unix::fs::symlink;
+
+        let destination = tempfile::tempdir().unwrap();
+        let path = destination.path();
+        fs::create_dir(path.join("folder")).unwrap();
+        fs::write(path.join("folder/file.txt"), b"original").unwrap();
+        symlink("folder", path.join("linked-folder")).unwrap();
+        symlink("folder/file.txt", path.join("linked-file")).unwrap();
+        symlink("missing-file", path.join("dangling-link")).unwrap();
+        fs::hard_link(path.join("folder/file.txt"), path.join("hard-link")).unwrap();
+
+        let mut transfer = TrzszTransfer::new(Box::new(std::io::sink()));
+        let directory = Directory::open(path).unwrap();
+        transfer.transfer_config.overwrite = true;
+        assert!(transfer.create_file(&directory, "linked-file").is_err());
+        assert!(transfer.create_file(&directory, "hard-link").is_err());
+
+        let mut source: SourceFile = serde_json::from_value(serde_json::json!({
+            "path_id": 0,
+            "path_name": ["linked-folder", "other.txt"],
+            "is_dir": false
+        }))
+        .unwrap();
+        assert!(
+            transfer
+                .create_dir_or_file(&directory, &source, false)
+                .is_err()
+        );
+        source.rel_path.pop();
+        source.is_dir = true;
+        source.archive = true;
+        assert!(
+            transfer
+                .create_dir_or_file(&directory, &source, false)
+                .is_err()
+        );
+
+        transfer.transfer_config.overwrite = false;
+        let (_, name) = transfer.create_file(&directory, "dangling-link").unwrap();
+        assert_eq!(name, "dangling-link.0");
+        assert!(!path.join("missing-file").exists());
+        assert!(!path.join("folder/other.txt").exists());
+        assert_eq!(fs::read(path.join("folder/file.txt")).unwrap(), b"original");
     }
 
     struct TrackingWriter(std::sync::Arc<AtomicBool>);

@@ -456,7 +456,8 @@ impl TrzszFilter {
             (!path.as_os_str().is_empty()).then(|| expand_home_path(path));
     }
 
-    /// Set the default client-side download directory used when no selector is set.
+    /// Set the download directory used when no selector is set, or its suggested start path.
+    /// For untrusted connections, use a selector to confirm each incoming transfer.
     pub fn set_default_download_path(&self, path: impl AsRef<Path>) {
         let path = path.as_ref();
         *self.default_download_path.lock().unwrap() =
@@ -1542,7 +1543,7 @@ fn download_files(
         transfer.send_action(false, trigger.version.as_ref(), trigger.win_server)?;
         return Ok("Cancelled".to_string());
     };
-    check_path_writable(&path)?;
+    let directory = comm::open_writable_directory(&path)?;
     transfer.send_action(true, trigger.version.as_ref(), trigger.win_server)?;
     let config = transfer.recv_config()?;
     let mut progress = create_progress(
@@ -1554,7 +1555,7 @@ fn download_files(
         &trigger.tmux_prefix,
     );
     let mut callback = Some(&mut progress as &mut dyn ProgressCallback);
-    let names = transfer.recv_files(&path, &mut callback)?;
+    let names = transfer.recv_files_into(directory, &mut callback)?;
     let message = comm::format_saved_files(&names, &path);
     transfer.client_exit(&message)?;
     Ok(message)
@@ -1615,12 +1616,10 @@ fn choose_download_path(
     default_path: Option<&Path>,
     selector: Option<&DownloadSelector>,
 ) -> Result<Option<PathBuf>, TrzszError> {
-    if let Some(path) = default_path {
-        return Ok(Some(path.to_path_buf()));
-    }
+    let default_path = default_path.map(Path::to_path_buf);
     match selector {
-        Some(selector) => selector(None),
-        None => Ok(None),
+        Some(selector) => selector(default_path),
+        None => Ok(default_path),
     }
 }
 
@@ -1748,6 +1747,24 @@ impl ProgressCallback for FilterProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_selector_can_cancel_with_a_default_directory() {
+        let default = PathBuf::from("downloads");
+        let expected = default.clone();
+        let selector: DownloadSelector = Arc::new(move |suggested| {
+            assert_eq!(suggested.as_ref(), Some(&expected));
+            Ok(None)
+        });
+        assert_eq!(
+            choose_download_path(Some(&default), Some(&selector)).unwrap(),
+            None
+        );
+        assert_eq!(
+            choose_download_path(Some(&default), None).unwrap(),
+            Some(default)
+        );
+    }
     use std::io::Cursor;
 
     #[derive(Clone)]

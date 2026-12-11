@@ -29,6 +29,7 @@ pub mod comm;
 pub mod escape;
 pub mod filter;
 pub mod progress;
+pub(crate) mod receive_path;
 pub mod relay;
 pub(crate) mod stop_prompt;
 pub mod transfer;
